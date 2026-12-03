@@ -259,6 +259,10 @@ const CAPABILITY_TABS = [
 // FAQ Data
 const FAQS = [
   {
+    q: "What is NeuralEye (Neural Eye / 3D Vision AI Eye) and how does it work?",
+    a: "NeuralEye—often searched as Neural Eye, Eye Neural, AI Eye, or 3D Eye—is a real-time 3D Vision and multi-object detection platform created by Chandrakant Chavan. It uses deep neural networks (YOLOv11 & ONNX Runtime) to recognize 80+ object categories with 3D spatial depth estimation directly in your browser.",
+  },
+  {
     q: "How does NeuralEye run inference in the browser without sending video to a cloud server?",
     a: "NeuralEye compiles the YOLOv11 deep learning architecture to WebAssembly (WASM) with SIMD multi-threading and WebGL acceleration. Media frames never leave your device: all matrix computations occur directly in client-side WebWorkers.",
   },
