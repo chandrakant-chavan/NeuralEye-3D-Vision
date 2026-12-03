@@ -4,11 +4,29 @@
   "outputDirectory": "frontend/dist",
   "rewrites": [
     {
-      "source": "/(.*)",
+      "source": "/((?!assets/|models/|samples/|google.*\\.html|robots\\.txt|sitemap\\.xml|manifest\\.json|sw\\.js|Report\\.pdf|Report\\.html|favicon\\..*|apple-touch-icon\\.png|neuraleye-.*).*)",
       "destination": "/index.html"
     }
   ],
   "headers": [
+    {
+      "source": "/google(.*)\\.html",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/(robots\\.txt|sitemap\\.xml)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
+    },
     {
       "source": "/sw.js",
       "headers": [
