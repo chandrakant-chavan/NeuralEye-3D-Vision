@@ -80,7 +80,6 @@ html {
   overflow-x: clip;
   overflow-y: auto;
   scroll-behavior: smooth;
-  -webkit-overflow-scrolling: touch;
   touch-action: pan-y;
   overscroll-behavior-y: auto;
   background: #edf3ff;
@@ -108,8 +107,22 @@ body,
 .settings-glass-card,
 .inner-page-container,
 * {
-  scrollbar-width: none !important; /* Firefox */
   -ms-overflow-style: none !important; /* IE 10+ and Edge */
+}
+
+@supports (scrollbar-width: none) {
+  html,
+  body,
+  #root,
+  .app-shell,
+  .neuraleye-shell,
+  .main-content-scroll,
+  .reports-page-wrapper,
+  .settings-glass-card,
+  .inner-page-container,
+  * {
+    scrollbar-width: none !important;
+  }
 }
 
 ::-webkit-scrollbar,
@@ -141,7 +154,6 @@ body {
   position: relative;
   overflow-x: clip;
   overflow-y: visible;
-  -webkit-overflow-scrolling: touch;
   touch-action: pan-y;
 }
 
