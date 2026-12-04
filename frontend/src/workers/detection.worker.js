@@ -1,4 +1,9 @@
-import * as ort from 'onnxruntime-web';
+import * as ort from 'onnxruntime-web/wasm';
+
+// Configure ONNX Runtime WebAssembly for maximum compatibility on mobile & desktop browsers
+ort.env.wasm.numThreads = 1;
+ort.env.wasm.proxy = false;
+ort.env.wasm.simd = true;
 
 let session = null;
 
@@ -25,13 +30,53 @@ const SPURIOUS_WEBCAM_CLASSES = new Set([
 
 async function loadModel(modelPath = '/models/yolov8n.onnx') {
   try {
-    session = await ort.InferenceSession.create(modelPath, {
-      executionProviders: ['webgpu', 'webgl', 'wasm'],
+    self.postMessage({ type: 'LOADING_PROGRESS', progress: 5 });
+
+    const response = await fetch(modelPath, { cache: 'force-cache' });
+    if (!response.ok) {
+      throw new Error(`Model download failed (HTTP ${response.status})`);
+    }
+
+    const contentLength = Number(response.headers.get('content-length') || 0);
+    let modelBytes;
+
+    if (response.body && contentLength > 0) {
+      const reader = response.body.getReader();
+      const chunks = [];
+      let received = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.length;
+        const pct = Math.min(85, Math.max(10, Math.round((received / contentLength) * 80) + 5));
+        self.postMessage({ type: 'LOADING_PROGRESS', progress: pct });
+      }
+
+      modelBytes = new Uint8Array(received);
+      let offset = 0;
+      for (const chunk of chunks) {
+        modelBytes.set(chunk, offset);
+        offset += chunk.length;
+      }
+    } else {
+      const buf = await response.arrayBuffer();
+      modelBytes = new Uint8Array(buf);
+      self.postMessage({ type: 'LOADING_PROGRESS', progress: 85 });
+    }
+
+    self.postMessage({ type: 'LOADING_PROGRESS', progress: 92 });
+    session = await ort.InferenceSession.create(modelBytes, {
+      executionProviders: ['wasm'],
       graphOptimizationLevel: 'all'
     });
+
+    self.postMessage({ type: 'LOADING_PROGRESS', progress: 100 });
     self.postMessage({ type: 'LOADED', modelPath });
   } catch (e) {
-    self.postMessage({ type: 'ERROR', error: e.message });
+    self.postMessage({ type: 'LOAD_ERROR', error: e?.message || String(e) });
+    self.postMessage({ type: 'ERROR', error: e?.message || String(e) });
   }
 }
 

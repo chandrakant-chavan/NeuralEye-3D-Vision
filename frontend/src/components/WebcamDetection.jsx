@@ -20,6 +20,8 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
   const [useBackend, setUseBackend] = useState(false);
   const [isMirrored, setIsMirrored] = useState(false);
   const [isModelLoaded, setIsModelLoaded] = useState(false);
+  const [modelError, setModelError] = useState(null);
+  const [loadProgress, setLoadProgress] = useState(0);
   const [detections, setDetections] = useState([]);
   const [modelMode, setModelMode] = useState('coco80');
   const [filterSpurious, setFilterSpurious] = useState(true);
@@ -110,16 +112,30 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
       });
 
       workerRef.current.onmessage = (e) => {
-        const { type, detections: workerDetections, error } = e.data;
-        if (type === 'LOADED') {
+        const { type, detections: workerDetections, error, progress } = e.data;
+        if (type === 'LOADING_PROGRESS') {
+          setLoadProgress(progress || 0);
+        } else if (type === 'LOADED') {
           setIsModelLoaded(true);
+          setModelError(null);
+          setLoadProgress(100);
         } else if (type === 'RESULTS') {
           setDetections(workerDetections || []);
+          isProcessing.current = false;
+        } else if (type === 'LOAD_ERROR') {
+          console.error("Worker load error:", error);
+          setModelError(error || 'Failed to load ONNX Vision model');
           isProcessing.current = false;
         } else if (type === 'ERROR') {
           console.error("Worker detection error:", error);
           isProcessing.current = false;
         }
+      };
+
+      workerRef.current.onerror = (err) => {
+        console.error("Worker runtime error:", err);
+        setModelError(err?.message || 'ONNX worker failed to start');
+        isProcessing.current = false;
       };
 
       workerRef.current.postMessage({ type: 'LOAD' });
@@ -811,9 +827,38 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
             <div className="live-scanning-empty-row">
               <ScanLine size={16} className="scan-pulse-icon" />
               <span>
-                {isModelLoaded
-                  ? 'Scanning camera feed... Point camera at objects (Person, Phone, Car, Bottle, Chair, etc.)'
-                  : 'Initializing ONNX AI Vision Engine in browser...'}
+                {modelError && !useBackend ? (
+                  <>
+                    AI Engine Error: {modelError}.{' '}
+                    <button
+                      type="button"
+                      className="strip-toggle-btn active"
+                      onClick={() => {
+                        setModelError(null);
+                        setLoadProgress(0);
+                        workerRef.current?.postMessage({ type: 'LOAD' });
+                      }}
+                    >
+                      Retry Engine
+                    </button>
+                    {ready && (
+                      <>
+                        {' '}or{' '}
+                        <button
+                          type="button"
+                          className="strip-toggle-btn active"
+                          onClick={() => setUseBackend(true)}
+                        >
+                          Use Cloud Server
+                        </button>
+                      </>
+                    )}
+                  </>
+                ) : isModelLoaded || useBackend ? (
+                  'Scanning camera feed... Point camera at objects (Person, Laptop, Phone, Car, Bottle, Chair, etc.)'
+                ) : (
+                  `Loading ONNX AI Vision Engine (${loadProgress}%)...`
+                )}
               </span>
             </div>
           ) : stripView === 'list' ? (

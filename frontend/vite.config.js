@@ -57,6 +57,6 @@ export default defineConfig({
     headers: securityHeaders,
   },
   optimizeDeps: {
-    include: ['onnxruntime-web'],
+    include: ['onnxruntime-web', 'onnxruntime-web/wasm'],
   },
 })
