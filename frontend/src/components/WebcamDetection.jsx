@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { RefreshCw, Camera, FlipHorizontal2, List, Layers, Tag, ScanLine } from 'lucide-react';
 import config from '../config';
 import { getClassMetadata, formatConfidence } from '../utils/detectionColors';
 import SecurityService from '../utils/security';
@@ -8,21 +9,27 @@ const TECH_CLASSES = [
   'chair', 'tv', 'book', 'clock', 'scissors', 'backpack', 'handbag'
 ];
 
+const isMobileDevice = () =>
+  typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+
 export default function WebcamDetection({ isBackendReady: parentBackendReady, onDetectionsChange }) {
   const [isStreaming, setIsStreaming] = useState(false);
+  const [isSwitchingCamera, setIsSwitchingCamera] = useState(false);
+  const [facingMode, setFacingMode] = useState(() => (isMobileDevice() ? 'environment' : 'user'));
   const [confidence, setConfidence] = useState(0.25);
   const [useBackend, setUseBackend] = useState(false);
   const [isMirrored, setIsMirrored] = useState(false);
   const [isModelLoaded, setIsModelLoaded] = useState(false);
   const [detections, setDetections] = useState([]);
-  const [modelMode, setModelMode] = useState('smart');
+  const [modelMode, setModelMode] = useState('coco80');
   const [filterSpurious, setFilterSpurious] = useState(true);
   const [yoloPrompt, setYoloPrompt] = useState('smartphone, person, hand, cap, glasses');
   const [cameraError, setCameraError] = useState(null);
-  const [stripView, setStripView] = useState('grouped'); // 'grouped' or 'instances'
+  const [stripView, setStripView] = useState('list'); // 'list', 'grouped', or 'instances'
 
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
+  const offscreenCanvasRef = useRef(null);
   const workerRef = useRef(null);
   const animationFrameRef = useRef(null);
   const isProcessing = useRef(false);
@@ -44,10 +51,12 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
     if (!detections || detections.length === 0) return [];
 
     const counts = {};
+    const bestConf = {};
     detections.forEach((d) => {
       const meta = getClassMetadata(d.label);
       const cat = meta.displayLabel || d.label;
       counts[cat] = (counts[cat] || 0) + 1;
+      bestConf[cat] = Math.max(bestConf[cat] || 0, d.confidence || 0);
     });
 
     const getPluralName = (name, count) => {
@@ -65,10 +74,17 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
           label: cat,
           pluralLabel: getPluralName(cat, count),
           count,
+          bestConfidence: bestConf[cat],
           color: meta.color,
         };
       })
-      .sort((a, b) => b.count - a.count);
+      .sort((a, b) => b.count - a.count || b.bestConfidence - a.bestConfidence);
+  }, [detections]);
+
+  // Sorted list-wise instances (highest confidence first)
+  const sortedDetections = useMemo(() => {
+    if (!detections || detections.length === 0) return [];
+    return [...detections].sort((a, b) => (b.confidence || 0) - (a.confidence || 0));
   }, [detections]);
 
   // Background health check
@@ -116,10 +132,29 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
     };
   }, []);
 
-  const startWebcam = async () => {
+  const stopCameraTracks = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  }, []);
+
+  // Cleanup active camera tracks on unmount
+  useEffect(() => {
+    return () => {
+      stopCameraTracks();
+      if (animationFrameRef.current) {
+        cancelAnimationFrame(animationFrameRef.current);
+      }
+    };
+  }, [stopCameraTracks]);
+
+  const openCameraStream = useCallback(async (targetMode) => {
     setCameraError(null);
 
-    // Check for Secure Context / getUserMedia availability
     if (!navigator?.mediaDevices?.getUserMedia) {
       const isInsecureRemote = !window.isSecureContext && window.location.hostname !== 'localhost';
       setCameraError({
@@ -128,22 +163,64 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
           ? 'Camera access is blocked because this page is served over plain HTTP on a network IP.'
           : 'Webcam mediaDevices API is not supported in this browser environment.'
       });
-      return;
+      return false;
     }
 
+    // Release previous camera stream before requesting the opposite lens (required on mobile browsers)
+    stopCameraTracks();
+    isProcessing.current = false;
+
+    const tryGetStream = async () => {
+      const candidates = [
+        { video: { facingMode: { exact: targetMode }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+        { video: { facingMode: { ideal: targetMode }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+        { video: { facingMode: { ideal: targetMode }, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
+        { video: true, audio: false }
+      ];
+
+      let lastErr = null;
+      for (const constraints of candidates) {
+        try {
+          return await navigator.mediaDevices.getUserMedia(constraints);
+        } catch (err) {
+          lastErr = err;
+          if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+            throw err;
+          }
+        }
+      }
+      throw lastErr;
+    };
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
-        audio: false,
-      });
+      const stream = await tryGetStream();
       streamRef.current = stream;
+
+      // Sync active facingMode from track capabilities/settings when browser reports it
+      const videoTrack = stream.getVideoTracks()[0];
+      const trackFacing = videoTrack?.getSettings?.()?.facingMode;
+      if (trackFacing === 'user' || trackFacing === 'environment') {
+        setFacingMode(trackFacing);
+        if (trackFacing === 'environment') {
+          setIsMirrored(false);
+        }
+      } else if (targetMode === 'environment') {
+        setIsMirrored(false);
+      }
+
       if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        videoRef.current.onloadedmetadata = () => {
-          videoRef.current.play();
+        const video = videoRef.current;
+        video.srcObject = stream;
+        video.onloadedmetadata = async () => {
+          try {
+            await video.play();
+          } catch (playErr) {
+            console.warn('Autoplay resume warning:', playErr);
+          }
           setIsStreaming(true);
         };
       }
+      return true;
     } catch (err) {
       console.error("Error accessing webcam: ", err);
       const isInsecureRemote = !window.isSecureContext && window.location.hostname !== 'localhost';
@@ -152,7 +229,7 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
           type: 'insecure_origin',
           message: 'Camera access blocked: Mobile browsers require HTTPS or localhost for camera hardware permissions.'
         });
-      } else if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+      } else if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
         setCameraError({
           type: 'permission_denied',
           message: 'Camera permission was denied. Please allow camera access in your browser site settings.'
@@ -160,20 +237,20 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
       } else {
         setCameraError({
           type: 'generic',
-          message: `Unable to access camera (${err.message || 'Check camera connection and browser permissions'}).`
+          message: `Unable to access camera (${err?.message || 'Check camera connection and browser permissions'}).`
         });
       }
+      setIsStreaming(false);
+      return false;
     }
+  }, [stopCameraTracks]);
+
+  const startWebcam = async () => {
+    await openCameraStream(facingMode);
   };
 
   const stopWebcam = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop());
-      streamRef.current = null;
-    }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
+    stopCameraTracks();
     if (animationFrameRef.current) {
       cancelAnimationFrame(animationFrameRef.current);
     }
@@ -183,17 +260,38 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
     isProcessing.current = false;
   };
 
+  const handleFlipCamera = async () => {
+    if (isSwitchingCamera) return;
+    const nextMode = facingMode === 'environment' ? 'user' : 'environment';
+    setFacingMode(nextMode);
+    if (nextMode === 'environment') {
+      setIsMirrored(false);
+    }
+
+    if (isStreaming) {
+      setIsSwitchingCamera(true);
+      setDetections([]);
+      try {
+        await openCameraStream(nextMode);
+      } finally {
+        setIsSwitchingCamera(false);
+      }
+    }
+  };
+
   const detectFrame = useCallback(async () => {
     if (!videoRef.current || !isStreaming || isProcessing.current) return;
+    if (!useBackend && (!isModelLoaded || !workerRef.current)) return;
 
     const video = videoRef.current;
-    const vW = video.videoWidth || 640;
-    const vH = video.videoHeight || 640;
-    if (vW === 0 || vH === 0) return;
+    if (video.readyState < 2) return;
+    const vW = video.videoWidth;
+    const vH = video.videoHeight;
+    if (!vW || !vH) return;
 
     isProcessing.current = true;
 
-    // Aspect-ratio preserving letterbox for maximum YOLO accuracy
+    // Aspect-ratio preserving letterbox for maximum YOLO accuracy (portrait & landscape safe)
     const scale = Math.min(640 / vW, 640 / vH);
     const scaledW = vW * scale;
     const scaledH = vH * scale;
@@ -202,11 +300,14 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
 
     letterboxRef.current = { scale, padX, padY, vW, vH };
 
-    const canvas = document.createElement('canvas');
-    canvas.width = 640;
-    canvas.height = 640;
-    const ctx = canvas.getContext('2d');
-    
+    if (!offscreenCanvasRef.current) {
+      offscreenCanvasRef.current = document.createElement('canvas');
+      offscreenCanvasRef.current.width = 640;
+      offscreenCanvasRef.current.height = 640;
+    }
+    const canvas = offscreenCanvasRef.current;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
     // Fill with neutral YOLO letterbox background
     ctx.fillStyle = '#727272';
     ctx.fillRect(0, 0, 640, 640);
@@ -214,6 +315,10 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
 
     if (useBackend) {
       canvas.toBlob(async (blob) => {
+        if (!blob) {
+          isProcessing.current = false;
+          return;
+        }
         const formData = new FormData();
         formData.append('file', blob, 'webcam.jpg');
         formData.append('confidence', confidence.toString());
@@ -233,26 +338,31 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
         }
       }, 'image/jpeg', 0.85);
     } else {
-      const imageData = ctx.getImageData(0, 0, 640, 640);
-      let allowed = null;
-      if (modelMode === 'smart') {
-        allowed = TECH_CLASSES;
-      }
-      workerRef.current.postMessage({
-        type: 'DETECT',
-        data: {
-          buffer: imageData.data.buffer,
-          threshold: confidence,
-          iouThreshold: 0.35,
-          options: {
-            filterSpurious: filterSpurious,
-            allowedClasses: allowed,
-            yoloPrompt: modelMode === 'yoloworld' ? yoloPrompt : null
-          }
+      try {
+        const imageData = ctx.getImageData(0, 0, 640, 640);
+        let allowed = null;
+        if (modelMode === 'smart') {
+          allowed = TECH_CLASSES;
         }
-      }, [imageData.data.buffer]);
+        workerRef.current.postMessage({
+          type: 'DETECT',
+          data: {
+            buffer: imageData.data.buffer,
+            threshold: confidence,
+            iouThreshold: 0.35,
+            options: {
+              filterSpurious: filterSpurious,
+              allowedClasses: allowed,
+              yoloPrompt: modelMode === 'yoloworld' ? yoloPrompt : null
+            }
+          }
+        }, [imageData.data.buffer]);
+      } catch (err) {
+        console.error('Frame extraction error:', err);
+        isProcessing.current = false;
+      }
     }
-  }, [isStreaming, confidence, useBackend, modelMode, filterSpurious, yoloPrompt]);
+  }, [isStreaming, isModelLoaded, confidence, useBackend, modelMode, filterSpurious, yoloPrompt]);
 
   // Real-time animation loop
   useEffect(() => {
@@ -320,12 +430,10 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
 
     if (Math.abs(videoRatio - elemRatio) > 0.01) {
       if (videoRatio > elemRatio) {
-        // Video is wider than element box: black bars top & bottom
         renderW = dispW;
         renderH = dispW / videoRatio;
         offsetY = (dispH - renderH) / 2;
       } else {
-        // Video is taller than element box: black bars left & right
         renderH = dispH;
         renderW = dispH * videoRatio;
         offsetX = (dispW - renderW) / 2;
@@ -380,43 +488,40 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
       if (cornerLen >= 4) {
         ctx.lineWidth = 3.2;
         ctx.beginPath();
-        // Top-left
         ctx.moveTo(scaledX, scaledY + cornerLen);
         ctx.lineTo(scaledX, scaledY);
         ctx.lineTo(scaledX + cornerLen, scaledY);
-        // Top-right
         ctx.moveTo(scaledX + scaledW - cornerLen, scaledY);
         ctx.lineTo(scaledX + scaledW, scaledY);
         ctx.lineTo(scaledX + scaledW, scaledY + cornerLen);
-        // Bottom-left
         ctx.moveTo(scaledX, scaledY + scaledH - cornerLen);
         ctx.lineTo(scaledX, scaledY + scaledH);
         ctx.lineTo(scaledX + cornerLen, scaledY + scaledH);
-        // Bottom-right
         ctx.moveTo(scaledX + scaledW - cornerLen, scaledY + scaledH);
         ctx.lineTo(scaledX + scaledW, scaledY + scaledH);
         ctx.lineTo(scaledX + scaledW, scaledY + scaledH - cornerLen);
         ctx.stroke();
       }
 
-      // 3. Solid Label Badge
+      // 3. Solid Label Badge (clamped within viewport bounds for mobile portrait screens)
       const confFormatted = formatConfidence(det.confidence);
       const badgeText = `${meta.displayLabel}: ${confFormatted}`;
       ctx.font = '600 12px "JetBrains Mono", Menlo, Consolas, monospace';
       const textWidth = ctx.measureText(badgeText).width;
       const badgeW = Math.round(textWidth + 14);
       const badgeH = 20;
-      const badgeY = scaledY >= badgeH + 3 ? scaledY - badgeH - 3 : scaledY + 3;
+      const badgeX = Math.max(2, Math.min(dispW - badgeW - 2, scaledX));
+      const badgeY = scaledY >= badgeH + 3 ? scaledY - badgeH - 3 : Math.min(dispH - badgeH - 2, scaledY + 3);
 
       ctx.fillStyle = meta.bg;
       ctx.shadowColor = 'rgba(0,0,0,0.5)';
       ctx.shadowBlur = 4;
-      ctx.fillRect(scaledX, badgeY, badgeW, badgeH);
+      ctx.fillRect(badgeX, badgeY, badgeW, badgeH);
       ctx.shadowBlur = 0;
 
       ctx.fillStyle = meta.text || '#000000';
       ctx.textBaseline = 'middle';
-      ctx.fillText(badgeText, scaledX + 7, badgeY + badgeH / 2);
+      ctx.fillText(badgeText, badgeX + 7, badgeY + badgeH / 2);
     });
 
     ctx.restore();
@@ -431,20 +536,34 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
     return () => window.removeEventListener('resize', drawBoundingBoxes);
   }, [drawBoundingBoxes]);
 
+  const activeCameraLabel = facingMode === 'environment' ? 'Back Camera' : 'Front Camera';
+  const switchCameraTargetLabel = facingMode === 'environment' ? 'Switch to Front' : 'Switch to Back';
+
   return (
     <div className="detection-viewport-wrapper">
       {/* Controls Bar */}
       <div className="viewport-controls-bar">
         <div className="controls-left">
           {!isStreaming ? (
-            <button className="ctrl-btn start-camera-btn" onClick={startWebcam}>
+            <button type="button" className="ctrl-btn start-camera-btn" onClick={startWebcam}>
               <span className="rec-dot"></span> Start Camera Feed
             </button>
           ) : (
-            <button className="ctrl-btn stop-camera-btn" onClick={stopWebcam}>
+            <button type="button" className="ctrl-btn stop-camera-btn" onClick={stopWebcam}>
               Stop Feed
             </button>
           )}
+
+          <button
+            type="button"
+            className={`ctrl-btn camera-switch-btn ${facingMode === 'environment' ? 'back-active' : 'front-active'}`}
+            onClick={handleFlipCamera}
+            disabled={isSwitchingCamera}
+            title={`Active: ${activeCameraLabel}. Click to flip between Back and Front camera.`}
+          >
+            <RefreshCw size={15} className={isSwitchingCamera ? 'spin-icon' : ''} />
+            <span>{isSwitchingCamera ? 'Switching...' : switchCameraTargetLabel}</span>
+          </button>
 
           <div className="slider-box">
             <span className="slider-label">Conf: {confidence.toFixed(2)}</span>
@@ -464,7 +583,8 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
               onClick={() => setIsMirrored((prev) => !prev)}
               title="Mirror camera view horizontally"
             >
-              <span>⇄</span> {isMirrored ? 'Mirrored' : 'Mirror Feed'}
+              <FlipHorizontal2 size={15} />
+              <span>{isMirrored ? 'Mirrored' : 'Mirror'}</span>
             </button>
           )}
         </div>
@@ -482,7 +602,7 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
 
           <div className="engine-status-tag">
             <span className={`status-dot ${isStreaming ? 'online' : (isModelLoaded ? 'online' : 'loading')}`}></span>
-            {isStreaming ? 'Streaming Live' : isModelLoaded ? 'ONNX Standby' : 'Loading Engine...'}
+            {isStreaming ? `${activeCameraLabel} Live` : isModelLoaded ? 'ONNX Standby' : 'Loading Engine...'}
           </div>
         </div>
       </div>
@@ -496,8 +616,8 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
             onChange={(e) => setModelMode(e.target.value)}
             className="arch-select"
           >
-            <option value="smart">Smart Desk & Gadgets (Suppresses Noise)</option>
-            <option value="coco80">COCO 80 Standard Objects (Raw)</option>
+            <option value="coco80">COCO 80 Everyday Objects (All Mobile &amp; Outdoor)</option>
+            <option value="smart">Smart Desk &amp; Gadgets (Office Focus)</option>
             <option value="yoloworld">YOLO-World Zero-Shot Prompting</option>
             <option value="openimages">OpenImages 600 Categories (Extended)</option>
           </select>
@@ -587,13 +707,33 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
       )}
 
       {/* Main Video Viewport */}
-      <div className="viewport-screen">
+      <div className={`viewport-screen ${isStreaming ? 'is-streaming' : ''}`}>
         {/* Cybernetic HUD 3D Corner Reticles */}
         <div className="hud-corner hud-top-left" />
         <div className="hud-corner hud-top-right" />
         <div className="hud-corner hud-bottom-left" />
         <div className="hud-corner hud-bottom-right" />
         <div className="hud-perspective-grid" />
+
+        {/* Live Floating Camera HUD Controls (Quick Phone Flip + Count) */}
+        {isStreaming && (
+          <div className="live-hud-overlay-bar">
+            <span className="hud-overlay-pill hud-lens-badge">
+              <Camera size={13} />
+              <span>{activeCameraLabel} • {detections.length} Detected</span>
+            </span>
+            <button
+              type="button"
+              className="hud-overlay-flip-btn"
+              onClick={handleFlipCamera}
+              disabled={isSwitchingCamera}
+              aria-label="Flip between front and back camera"
+            >
+              <RefreshCw size={14} className={isSwitchingCamera ? 'spin-icon' : ''} />
+              <span>Flip</span>
+            </button>
+          </div>
+        )}
 
         {!isStreaming && (
           <div className="empty-viewport-state">
@@ -603,7 +743,9 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
                 <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
               </svg>
             </div>
-            <p>Live camera stream offline. Click "Start Camera Feed" above to begin 3D real-time neural detection.</p>
+            <p>
+              Live camera offline ({activeCameraLabel} selected). Tap <strong>&quot;Start Camera Feed&quot;</strong> or switch Back/Front camera above.
+            </p>
           </div>
         )}
         
@@ -621,11 +763,11 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
             autoPlay 
             playsInline 
             muted
-            className="feed-img"
+            onLoadedData={drawBoundingBoxes}
+            onResize={drawBoundingBoxes}
+            className="feed-img webcam-feed-video"
             style={{
               transform: isMirrored ? 'scaleX(-1)' : 'none',
-              maxWidth: '100%',
-              height: 'auto',
               display: 'block'
             }}
           />
@@ -633,34 +775,77 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
         </div>
       </div>
 
-      {/* Detection Pills Bar */}
-      {detections.length > 0 && (
+      {/* Live Detected Objects List & Breakdown Panel */}
+      {(isStreaming || detections.length > 0) && (
         <div className="active-detections-strip">
           <div className="strip-header-row">
             <div className="strip-title">
-              Detected in Scene ({detections.length} Total • {groupedDetections.length} Classes):
+              Detected Objects List ({detections.length} Total • {groupedDetections.length} Classes)
             </div>
             <div className="strip-view-toggles">
+              <button
+                type="button"
+                className={`strip-toggle-btn ${stripView === 'list' ? 'active' : ''}`}
+                onClick={() => setStripView('list')}
+              >
+                <List size={12} /> List View
+              </button>
               <button
                 type="button"
                 className={`strip-toggle-btn ${stripView === 'grouped' ? 'active' : ''}`}
                 onClick={() => setStripView('grouped')}
               >
-                Grouped Count
+                <Layers size={12} /> Grouped ({groupedDetections.length})
               </button>
               <button
                 type="button"
                 className={`strip-toggle-btn ${stripView === 'instances' ? 'active' : ''}`}
                 onClick={() => setStripView('instances')}
               >
-                All Instances ({detections.length})
+                <Tag size={12} /> Badges ({detections.length})
               </button>
             </div>
           </div>
 
-          <div className="strip-pills">
-            {stripView === 'grouped' ? (
-              groupedDetections.map((item, idx) => (
+          {detections.length === 0 ? (
+            <div className="live-scanning-empty-row">
+              <ScanLine size={16} className="scan-pulse-icon" />
+              <span>
+                {isModelLoaded
+                  ? 'Scanning camera feed... Point camera at objects (Person, Phone, Car, Bottle, Chair, etc.)'
+                  : 'Initializing ONNX AI Vision Engine in browser...'}
+              </span>
+            </div>
+          ) : stripView === 'list' ? (
+            <div className="detected-objects-listview" role="list" aria-label="Live detected objects">
+              {sortedDetections.map((det, idx) => {
+                const meta = getClassMetadata(det.label, det.confidence);
+                const confPct = Math.round((det.confidence || 0) * 1000) / 10;
+                return (
+                  <div key={`${det.label}-${idx}`} className="detected-list-row" role="listitem">
+                    <div className="detected-row-left">
+                      <span className="detected-row-index">#{idx + 1}</span>
+                      <span className="chip-dot" style={{ backgroundColor: meta.color }}></span>
+                      <span className="detected-row-name">{meta.displayLabel}</span>
+                    </div>
+                    <div className="detected-row-right">
+                      <div className="detected-conf-track" aria-hidden="true">
+                        <div
+                          className="detected-conf-fill"
+                          style={{ width: `${Math.min(100, confPct)}%`, backgroundColor: meta.color }}
+                        />
+                      </div>
+                      <span className="detected-row-conf" style={{ color: meta.color }}>
+                        {formatConfidence(det.confidence)}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : stripView === 'grouped' ? (
+            <div className="strip-pills">
+              {groupedDetections.map((item, idx) => (
                 <span
                   key={idx}
                   className="det-chip det-chip-grouped"
@@ -672,9 +857,11 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
                     {item.count}
                   </span>
                 </span>
-              ))
-            ) : (
-              detections.map((det, idx) => {
+              ))}
+            </div>
+          ) : (
+            <div className="strip-pills">
+              {sortedDetections.map((det, idx) => {
                 const meta = getClassMetadata(det.label, det.confidence);
                 return (
                   <span
@@ -686,9 +873,9 @@ export default function WebcamDetection({ isBackendReady: parentBackendReady, on
                     {meta.displayLabel}: {formatConfidence(det.confidence)}
                   </span>
                 );
-              })
-            )}
-          </div>
+              })}
+            </div>
+          )}
         </div>
       )}
     </div>
